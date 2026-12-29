@@ -4,8 +4,10 @@ import argparse
 import getpass
 import os
 import sys
+import time
 import traceback
 from datetime import date
+from pathlib import Path
 
 from credential_store import delete_saved_password, load_saved_password, save_password
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -17,6 +19,7 @@ USERNAME = os.getenv("CPPLUS_USERNAME", "admin")
 PROTOCOL = os.getenv("CPPLUS_PROTOCOL", "TCP")
 DESTINATION = r"C:\Users\NSUT-WC\Documents\gcom-record\automation"
 MAX_ATTEMPTS_PER_EXPORT = 2
+DOWNLOAD_WAIT_SECONDS = 120
 
 
 def parse_args() -> argparse.Namespace:
@@ -79,6 +82,188 @@ def click_video_trim_and_save(frame, all_frames=()) -> None:
         "Could not find two .cut_operation controls inside .cut_box.cut_show. "
         "Expected the first control to trim video and the second to save."
     )
+
+
+def mp4_snapshot(folder: Path) -> dict[Path, tuple[int, int]]:
+    return {
+        path: (path.stat().st_size, path.stat().st_mtime_ns)
+        for path in folder.iterdir()
+        if path.is_file() and path.suffix.lower() == ".mp4"
+    }
+
+
+def select_folder_in_windows_picker(destination: str) -> None:
+    """Choose a folder in the native CP PLUS Browse for Folder dialog."""
+    from pathlib import PureWindowsPath
+
+    from pywinauto import Desktop
+
+    target = PureWindowsPath(destination)
+    drive = target.drive
+    if not drive:
+        raise RuntimeError(f"The export folder must be an absolute Windows path: {destination}")
+
+    win32_error = None
+    try:
+        dialog = Desktop(backend="win32").window(title_re="(?i).*browse for folder.*")
+        dialog.wait("visible", timeout=15)
+        tree = dialog.child_window(class_name="SysTreeView32").wrapper_object()
+        drive_label = f"Windows ({drive})"
+        path_tail = list(target.parts[1:])
+        candidate_paths = [
+            ["This PC", drive_label, *path_tail],
+            ["Desktop", "This PC", drive_label, *path_tail],
+        ]
+        if len(target.parts) >= 4:
+            profile_name = target.parts[2]
+            candidate_paths.extend(
+                (
+                    [profile_name, *target.parts[3:]],
+                    ["Desktop", profile_name, *target.parts[3:]],
+                )
+            )
+        selected_item = None
+        path_errors = []
+        for tree_path in candidate_paths:
+            try:
+                print(f"Trying Windows folder tree: {' > '.join(tree_path)}", flush=True)
+                selected_item = tree.get_item(tree_path, exact=True)
+                if selected_item is not None:
+                    selected_item.select()
+                    break
+            except Exception as error:
+                path_errors.append(f"{' > '.join(tree_path)}: {error}")
+        if selected_item is None:
+            # The DVR plugin's shell picker exposes its tree as owner-drawn
+            # controls on some Windows builds. In that case pywinauto sees a
+            # blank tree item even though keyboard navigation still works.
+            # Use TreeView incremental search to select each visible folder.
+            print(
+                "Tree labels were unavailable; selecting the destination by "
+                "keyboard in the folder tree.",
+                flush=True,
+            )
+            # pywinauto.set_focus() also moves the physical cursor, which
+            # fails in non-interactive input desktops. Send TreeView keyboard
+            # messages to its HWND directly instead of using SendInput.
+            import ctypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            send_message = user32.SendMessageW
+            send_message.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_size_t,
+                ctypes.c_ssize_t,
+            )
+            send_message.restype = ctypes.c_ssize_t
+            tree_handle = ctypes.c_void_p(tree.handle)
+
+            # Give the TreeView keyboard focus with messages sent to its own
+            # HWND. pywinauto's set_focus()/click_input() move the real cursor
+            # and may be unavailable in the desktop session used by Chrome.
+            tree_rect = tree.rectangle()
+            click_x = min(12, max(2, (tree_rect.right - tree_rect.left) // 8))
+            click_y = min(10, max(2, (tree_rect.bottom - tree_rect.top) // 8))
+            click_lparam = (click_y << 16) | click_x
+            send_message(tree_handle, 0x0201, 1, click_lparam)  # WM_LBUTTONDOWN
+            send_message(tree_handle, 0x0202, 0, click_lparam)  # WM_LBUTTONUP
+            time.sleep(0.2)
+
+            def tree_key(virtual_key: int) -> None:
+                send_message(tree_handle, 0x0100, virtual_key, 0)  # WM_KEYDOWN
+                send_message(tree_handle, 0x0101, virtual_key, 0)  # WM_KEYUP
+
+            def tree_text(value: str) -> None:
+                for character in value:
+                    send_message(tree_handle, 0x0102, ord(character), 0)  # WM_CHAR
+                    time.sleep(0.03)
+
+            tree_key(0x24)  # VK_HOME
+            time.sleep(0.2)
+            keyboard_path = ["This PC", drive_label, *path_tail]
+            for folder_index, folder_name in enumerate(keyboard_path):
+                print(f"Sending TreeView search text: {folder_name}", flush=True)
+                tree_text(folder_name)
+                time.sleep(0.35)
+                if folder_index < len(keyboard_path) - 1:
+                    tree_key(0x27)  # VK_RIGHT: expand or enter selected item
+                    time.sleep(0.35)
+            selected_item = "keyboard navigation"
+        # pywinauto.click() sends WM_*BUTTON messages and rejects this picker
+        # when Chrome/plugin and Python have different integrity levels. The
+        # button's BM_CLICK message activates it without moving the mouse.
+        import ctypes
+
+        ok_button = dialog.child_window(title="OK", class_name="Button").wrapper_object()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        send_message = user32.SendMessageW
+        send_message.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        )
+        send_message.restype = ctypes.c_ssize_t
+        print("Confirming the selected folder in the Windows picker.", flush=True)
+        send_message(ctypes.c_void_p(ok_button.handle), 0x00F5, 0, 0)  # BM_CLICK
+        try:
+            dialog.wait_not("visible", timeout=15)
+        except Exception as error:
+            raise RuntimeError(
+                "The folder picker stayed open after its OK button was activated. "
+                "The tree may not have selected the requested destination."
+            ) from error
+        print("Windows folder picker accepted the destination.", flush=True)
+        return
+    except Exception as error:
+        win32_error = error
+
+    try:
+        dialog = Desktop(backend="uia").window(title_re="(?i).*browse for folder.*")
+        dialog.wait("visible", timeout=10)
+        items = dialog.descendants(control_type="TreeItem")
+        drive_suffix = f"({drive})".casefold()
+        drive_item = next(
+            (
+                item
+                for item in items
+                if item.window_text().strip().casefold().endswith(drive_suffix)
+                or item.window_text().strip().casefold() == drive.casefold()
+            ),
+            None,
+        )
+        if drive_item is None:
+            raise RuntimeError(f"Drive {drive} is not visible in the folder picker.")
+        drive_item.expand()
+        for folder_name in target.parts[1:-1]:
+            matches = [
+                item
+                for item in dialog.descendants(control_type="TreeItem")
+                if item.window_text().strip().casefold() == folder_name.casefold()
+            ]
+            if not matches:
+                raise RuntimeError(f"Folder {folder_name!r} is not visible in the folder picker.")
+            matches[-1].expand()
+        final_matches = [
+            item
+            for item in dialog.descendants(control_type="TreeItem")
+            if item.window_text().strip().casefold() == target.parts[-1].casefold()
+        ]
+        if not final_matches:
+            raise RuntimeError(f"Destination folder {target.parts[-1]!r} is not visible.")
+        final_matches[-1].click_input()
+        dialog.child_window(title="OK", control_type="Button").click_input()
+        dialog.wait_not("visible", timeout=15)
+    except Exception as uia_error:
+        try:
+            details = dialog.print_control_identifiers(depth=5, filename=None)
+        except Exception:
+            details = "(could not inspect picker controls)"
+        raise RuntimeError(
+            f"Could not select {destination!r} in the Windows folder picker. "
+            f"Win32 error: {win32_error}; UIA error: {uia_error}\n{details}"
+        ) from uia_error
 
 
 def select_recording_date(frame, recording_date: date) -> None:
@@ -235,7 +420,7 @@ def find_video_frame(page):
     for frame in page.frames:
         camera = frame.get_by_text("CAM5", exact=True)
         try:
-            camera.first.wait_for(state="visible", timeout=15000)
+            camera.first.wait_for(state="visible", timeout=30000)
             return frame
         except PlaywrightTimeoutError:
             continue
@@ -245,8 +430,23 @@ def find_video_frame(page):
     )
 
 
+def ensure_video_plugin_installed(frame) -> None:
+    warning = frame.get_by_text(
+        "To use this function, please download and install the plug-in", exact=False
+    ).last
+    if warning.count() and warning.is_visible():
+        raise RuntimeError(
+            "The CP PLUS video plug-in is not installed or enabled. "
+            "Use the page's 'Click here to download' link, install the vendor plug-in, "
+            "restart the browser, and rerun the export."
+        )
+
+
 def run_export(page, recording_date: date, camera_number: int, password: str, destination: str):
     camera_name = f"CAM{camera_number}"
+    export_folder = Path(destination).expanduser()
+    if not export_folder.is_dir():
+        raise RuntimeError(f"Export folder does not exist: {export_folder}")
     print(f"Opening {URL} for {recording_date:%Y-%m-%d} / {camera_name}", flush=True)
     page.goto(URL, wait_until="domcontentloaded", timeout=60000)
 
@@ -294,6 +494,7 @@ def run_export(page, recording_date: date, camera_number: int, password: str, de
         except PlaywrightTimeoutError:
             pass
     video_frame = find_video_frame(video_page)
+    ensure_video_plugin_installed(video_frame)
 
     print(f"Selecting recording date {recording_date:%Y-%m-%d}", flush=True)
     select_recording_date(video_frame, recording_date)
@@ -303,78 +504,125 @@ def run_export(page, recording_date: date, camera_number: int, password: str, de
     click_video_trim_and_save(video_frame, video_page.frames)
 
     print("Configuring the Video Clip modal", flush=True)
-    video_frame.get_by_text("Video Clip", exact=True).last.wait_for(
-        state="visible", timeout=15000
-    )
-    modal = video_frame.locator(".ant-modal:visible").last
-    if modal.count() == 0:
-        modal_title = video_frame.get_by_text("Video Clip", exact=True).last
-        modal = modal_title.locator("xpath=ancestor::*[contains(@class, 'modal')][1]")
-    path_field = modal.locator(
-        'input:visible[placeholder*="path" i], input:visible[name*="path" i], '
-        'input:visible[id*="path" i]'
-    ).first
-    if path_field.count() == 0:
-        path_field = modal.locator("input:visible").first
-    if path_field.count() == 0:
-        raise RuntimeError("Could not find the path field inside the Video Clip modal.")
-    if not path_field.is_disabled() and path_field.is_editable():
-        path_field.fill(destination)
+    modal_title = video_frame.get_by_text("Video Clip", exact=True).last
+    modal_title.wait_for(state="visible", timeout=15000)
+    print(f"Selecting writable export folder: {export_folder}", flush=True)
+    browse_button = video_frame.get_by_role("button", name="Browse", exact=True).last
+    if browse_button.count() == 0:
+        browse_button = video_frame.get_by_text("Browse", exact=True).last
+    browse_button.click()
+    select_folder_in_windows_picker(str(export_folder))
+    path_field = None
+    visible_inputs = video_frame.locator("input:visible")
+    for input_index in range(visible_inputs.count()):
+        candidate = visible_inputs.nth(input_index)
+        value = candidate.input_value().strip()
+        if value.startswith(("C:\\", "C:/", str(export_folder))):
+            path_field = candidate
+            break
+    if path_field is None:
+        raise RuntimeError("The Video Clip path input was not visible after choosing the export folder.")
     current_path = path_field.input_value()
     normalize_path = lambda value: value.replace("/", "\\").rstrip("\\").casefold()
-    if normalize_path(current_path) != normalize_path(destination):
-        path_field.evaluate(
-            """(el, value) => {
-                el.disabled = false;
-                el.readOnly = false;
-                const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-                setter.call(el, value);
-                el.dispatchEvent(new Event('input', {bubbles:true}));
-                el.dispatchEvent(new Event('change', {bubbles:true}));
-            }""",
-            destination,
+    if normalize_path(current_path) != normalize_path(str(export_folder)):
+        raise RuntimeError(
+            f"The picker closed, but the DVR path is {current_path!r}; "
+            f"expected {str(export_folder)!r}."
         )
-        current_path = path_field.input_value()
-    if normalize_path(current_path) != normalize_path(destination):
-        raise RuntimeError(f"Path field did not accept the requested folder. Current value: {current_path!r}")
-    print(f"Video Clip path set to {current_path}", flush=True)
+    print(f"Video Clip export folder confirmed: {current_path}", flush=True)
 
-    format_selects = modal.locator("select:visible")
+    format_selects = video_frame.locator("select:visible")
     if format_selects.count():
         format_selects.last.select_option(label="MP4")
     else:
-        current_format = modal.get_by_text("CPV", exact=True).last
+        current_format = video_frame.get_by_text("CPV", exact=True).last
         current_format.wait_for(state="visible", timeout=10000)
         current_format.click()
         mp4_option = video_frame.get_by_text("MP4", exact=True).last
         mp4_option.wait_for(state="visible", timeout=10000)
         mp4_option.click()
 
-    ok_button = modal.get_by_role("button", name="OK", exact=True).last
+    ok_button = video_frame.get_by_role("button", name="OK", exact=True).last
     if ok_button.count() == 0:
-        ok_button = modal.get_by_text("OK", exact=True).last
+        ok_button = video_frame.get_by_text("OK", exact=True).last
+    print(
+        "Video Clip modal state: "
+        + str(
+            video_frame.locator("input:visible,button:visible,[role=button]:visible").evaluate_all(
+                """els => els.map(el => ({tag:el.tagName, text:(el.innerText||'').trim(),
+                    value:el.value, disabled:!!el.disabled, ariaDisabled:el.getAttribute('aria-disabled'),
+                    title:el.title, cls:typeof el.className === 'string' ? el.className : ''}))"""
+            )
+        ),
+        flush=True,
+    )
+    if not ok_button.is_enabled():
+        raise RuntimeError(
+            "The Video Clip OK button is disabled after selecting the folder and MP4. "
+            "The modal control state is printed above."
+        )
+    files_before = {}
+    if export_folder.is_dir():
+        try:
+            files_before = mp4_snapshot(export_folder)
+        except OSError as error:
+            print(f"Could not inspect the export folder before export: {error}", flush=True)
+    downloads = []
+    video_page.on("download", lambda download: downloads.append(download))
     ok_button.click()
     try:
-        modal.wait_for(state="hidden", timeout=3000)
+        modal_title.wait_for(state="hidden", timeout=3000)
     except PlaywrightTimeoutError:
         print("Video Clip modal is still open; waiting 2 seconds and retrying OK once.", flush=True)
         page.wait_for_timeout(2000)
-        if modal.is_visible():
-            retry_button = modal.get_by_role("button", name="OK", exact=True).last
+        if modal_title.is_visible():
+            retry_button = video_frame.get_by_role("button", name="OK", exact=True).last
             if retry_button.count() == 0:
-                retry_button = modal.get_by_text("OK", exact=True).last
+                retry_button = video_frame.get_by_text("OK", exact=True).last
             retry_button.click()
         try:
-            modal.wait_for(state="hidden", timeout=30000)
+            modal_title.wait_for(state="hidden", timeout=30000)
         except PlaywrightTimeoutError as error:
-            modal_text = modal.inner_text()
+            modal_text = video_frame.locator("body").inner_text()[-1000:]
             raise RuntimeError(
                 f"Clicked OK twice, but the Video Clip modal stayed open. "
                 f"Modal text: {modal_text!r}"
             ) from error
+
+    print(f"Waiting up to {DOWNLOAD_WAIT_SECONDS} seconds for an MP4 in {export_folder}", flush=True)
+    deadline = time.monotonic() + DOWNLOAD_WAIT_SECONDS
+    resulting_file = None
+    while time.monotonic() < deadline:
+        if downloads:
+            download = downloads[0]
+            target = export_folder / download.suggested_filename
+            try:
+                download.save_as(str(target))
+            except Exception as error:
+                raise RuntimeError(f"Browser download could not be saved to {target}: {error}") from error
+            resulting_file = target
+            break
+        try:
+            current_files = mp4_snapshot(export_folder) if export_folder.is_dir() else {}
+        except OSError as error:
+            print(f"Could not inspect export folder while waiting: {error}", flush=True)
+            current_files = {}
+        changed = [
+            path
+            for path, details in current_files.items()
+            if files_before.get(path) != details
+        ]
+        if changed:
+            resulting_file = max(changed, key=lambda path: path.stat().st_mtime_ns)
+            break
+        page.wait_for_timeout(1000)
+    if resulting_file is None:
+        raise RuntimeError(
+            f"The Video Clip modal closed, but no new MP4 appeared in {export_folder} "
+            f"within {DOWNLOAD_WAIT_SECONDS} seconds."
+        )
     print(
-        f"Submitted {camera_name} clip export for {recording_date:%Y-%m-%d} "
-        f"to {destination} as MP4.",
+        f"Downloaded {camera_name} clip for {recording_date:%Y-%m-%d}: {resulting_file}",
         flush=True,
     )
     return video_page
@@ -451,6 +699,7 @@ def main() -> int:
                         )
                         context.close()
                         if attempt < MAX_ATTEMPTS_PER_EXPORT:
+                            time.sleep(3)
                             print("Retrying this date and camera in a new window.", flush=True)
                 if not export_succeeded:
                     failed_exports.append((recording_date, camera_name))

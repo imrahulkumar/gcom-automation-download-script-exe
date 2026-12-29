@@ -22,6 +22,7 @@ Each date and camera combination gets its own browser window. CAM5 and CAM6 are 
 - Python 3.10 or newer, available as `py` in PowerShell
 - Network access to the DVR (default address: `https://192.168.29.142/`)
 - A DVR account with permission to view and export recordings
+- The CP PLUS video plug-in installed and enabled. If the Video page shows a “download and install the plug-in” message, follow its link, install the plug-in, then restart the browser before exporting.
 
 ## Set up the project
 
@@ -169,7 +170,7 @@ The files have these roles:
 | `requirements.txt` | Runtime dependency list (Playwright) |
 | `requirements-build.txt` | Build dependency list (PyInstaller) |
 
-For each requested date and camera, the automation opens a Chromium browser context, signs in if necessary, opens the Video page, selects the date and camera, uses the trim/save controls, sets the export path and MP4 format, and clicks **OK**. If an export setup fails, it closes that window and retries once. Successful browser windows remain open for inspection; close them when finished. Review the console or GUI log for any date/camera entries marked as errors.
+For each requested date and camera, the automation opens a Chromium browser context, signs in if necessary, opens the Video page, selects the date and camera, uses the trim/save controls, chooses the configured export folder in the Windows picker, selects MP4, and clicks **OK**. It then waits up to 120 seconds for a browser download or a new/updated MP4 in that folder. If no file appears, the date/camera is reported as failed. If an export fails, it closes that window and retries once. Successful browser windows remain open for inspection; close them when finished. Review the console or GUI log for the resulting file path or any date/camera errors.
 
 ## Troubleshooting
 
@@ -187,4 +188,4 @@ For each requested date and camera, the automation opens a Chromium browser cont
 
 **The GUI says the project cannot be found.** Keep the EXE in this project’s `dist` folder or next to the project folder. The GUI also needs the project `.venv` and `cpplus_login.py`.
 
-**A date/camera export fails.** Check the run log or console traceback. Verify the DVR has recordings for that date, the selected camera is available, and the destination is valid. The program retries the failed date/camera once; a successful submission for another camera or date is not rolled back.
+**A date/camera export fails.** Check the run log or console traceback. Verify the DVR has recordings for that date, the selected camera is available, and the configured export folder exists and is writable. The program retries the failed date/camera once; a successful export for another camera or date is not rolled back.
